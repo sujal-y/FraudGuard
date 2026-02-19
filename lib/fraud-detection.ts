@@ -68,52 +68,75 @@ export class FraudDetector {
   }
 
   public analyze(): AnalysisResult {
+    const startTime = performance.now();
     const rings: FraudRing[] = [];
-    const suspiciousMap = new Map<string, SuspiciousAccount>();
+    const suspiciousMap = new Map<string, { patterns: Set<string>, ringIds: Set<string>, score: number }>();
 
     // 1. Circular Fund Routing
     const cycles = this.detectCycles();
     cycles.forEach((cycle, idx) => {
-      const ringId = `CYCLE-${idx + 1}`;
+      const ringId = `RING_${String(idx + 1).padStart(3, '0')}`;
+      const riskScore = this.calculateRingRiskScore(cycle, 'Circular Routing');
       rings.push({
         ring_id: ringId,
         member_accounts: cycle,
         pattern_type: 'Circular Routing',
-        details: `Cycle of length ${cycle.length}: ${cycle.join(' -> ')}`
+        details: `Cycle of length ${cycle.length}: ${cycle.join(' -> ')}`,
+        risk_score: riskScore
       });
-      this.updateSuspiciousMap(suspiciousMap, cycle, ringId, 'Circular Routing');
+      this.updateSuspiciousMap(suspiciousMap, cycle, ringId, `cycle_length_${cycle.length}`);
     });
 
     // 2. Layered Shell Networks
     const shells = this.detectShellNetworks();
     shells.forEach((path, idx) => {
-      const ringId = `SHELL-${idx + 1}`;
+      const ringId = `RING_${String(cycles.length + idx + 1).padStart(3, '0')}`;
+      const riskScore = this.calculateRingRiskScore(path, 'Layered Shell');
       rings.push({
         ring_id: ringId,
         member_accounts: path,
         pattern_type: 'Layered Shell',
-        details: `Shell path: ${path.join(' -> ')}`
+        details: `Shell path: ${path.join(' -> ')}`,
+        risk_score: riskScore
       });
-      this.updateSuspiciousMap(suspiciousMap, path, ringId, 'Layered Shell');
+      this.updateSuspiciousMap(suspiciousMap, path, ringId, 'layered_shell');
     });
 
     // 3. Smurfing
     const smurfs = this.detectSmurfing();
     smurfs.forEach((group, idx) => {
-      const ringId = `SMURF-${idx + 1}`;
+      const ringId = `RING_${String(cycles.length + shells.length + idx + 1).padStart(3, '0')}`;
+      const riskScore = this.calculateRingRiskScore(group.members, group.type);
       rings.push({
         ring_id: ringId,
         member_accounts: group.members,
         pattern_type: group.type,
-        details: `${group.type}: ${group.hub} connected to ${group.members.length - 1} others`
+        details: `${group.type}: ${group.hub} connected to ${group.members.length - 1} others`,
+        risk_score: riskScore
       });
-      this.updateSuspiciousMap(suspiciousMap, group.members, ringId, group.type);
+      const patternName = group.type === 'Smurfing (Fan-in)' ? 'smurfing_fan_in' : 'smurfing_fan_out';
+      this.updateSuspiciousMap(suspiciousMap, group.members, ringId, patternName);
     });
 
+    // Convert suspicious map to array format
+    const suspicious_accounts: SuspiciousAccount[] = [];
+    for (const [accountId, data] of suspiciousMap.entries()) {
+      // Each account can be in multiple rings, create entry for each ring
+      for (const ringId of data.ringIds) {
+        suspicious_accounts.push({
+          account_id: accountId,
+          suspicion_score: data.score,
+          detected_patterns: Array.from(data.patterns),
+          ring_id: ringId
+        });
+      }
+    }
+
+    // Sort by suspicion_score descending
+    suspicious_accounts.sort((a, b) => b.suspicion_score - a.suspicion_score);
+
     // Calculate stats
-    const flaggedAccounts = new Set<string>();
     let flaggedValue = 0;
-    
     const suspiciousIds = new Set(suspiciousMap.keys());
     for (const tx of this.transactions) {
         if (suspiciousIds.has(tx.sender_id) || suspiciousIds.has(tx.receiver_id)) {
@@ -121,20 +144,24 @@ export class FraudDetector {
         }
     }
 
+    const endTime = performance.now();
+    const processingTime = (endTime - startTime) / 1000;
+
     return {
       rings,
-      suspicious_accounts: Array.from(suspiciousMap.values()),
+      suspicious_accounts,
       graph_stats: {
         total_transactions: this.transactions.length,
         total_accounts: this.nodeStats.size,
         flagged_accounts: suspiciousMap.size,
         flagged_value: flaggedValue
-      }
+      },
+      processing_time_seconds: parseFloat(processingTime.toFixed(2))
     };
   }
 
   private updateSuspiciousMap(
-    map: Map<string, SuspiciousAccount>,
+    map: Map<string, { patterns: Set<string>, ringIds: Set<string>, score: number }>,
     accounts: string[],
     ringId: string,
     pattern: string
@@ -142,21 +169,60 @@ export class FraudDetector {
     for (const acc of accounts) {
       if (!map.has(acc)) {
         map.set(acc, {
-          account_id: acc,
-          detected_patterns: [],
-          ring_ids: [],
-          risk_score: 0
+          patterns: new Set(),
+          ringIds: new Set(),
+          score: 0
         });
       }
       const record = map.get(acc)!;
-      if (!record.detected_patterns.includes(pattern)) {
-        record.detected_patterns.push(pattern);
-        record.risk_score += 25; // Arbitrary score increment
+      
+      // Add pattern if not already present
+      if (!record.patterns.has(pattern)) {
+        record.patterns.add(pattern);
+        record.score = Math.min(100, record.score + 25); // Cap at 100
       }
-      if (!record.ring_ids.includes(ringId)) {
-        record.ring_ids.push(ringId);
+      
+      // Add ring ID
+      record.ringIds.add(ringId);
+      
+      // Add velocity pattern if account has high transaction count
+      const stats = this.nodeStats.get(acc);
+      if (stats && stats.totalTransactions > 20) {
+        if (!record.patterns.has('high_velocity')) {
+          record.patterns.add('high_velocity');
+          record.score = Math.min(100, record.score + 15);
+        }
       }
     }
+  }
+
+  private calculateRingRiskScore(accounts: string[], patternType: string): number {
+    let score = 0;
+    
+    // Base score by pattern type
+    if (patternType === 'Circular Routing') score += 40;
+    else if (patternType === 'Layered Shell') score += 35;
+    else if (patternType.includes('Smurfing')) score += 30;
+    
+    // Add score based on number of accounts involved
+    score += Math.min(30, accounts.length * 2);
+    
+    // Calculate total transaction volume in the ring
+    let totalVolume = 0;
+    const accountSet = new Set(accounts);
+    for (const tx of this.transactions) {
+      if (accountSet.has(tx.sender_id) && accountSet.has(tx.receiver_id)) {
+        totalVolume += tx.amount;
+      }
+    }
+    
+    // Add score based on volume (logarithmic scale)
+    if (totalVolume > 100000) score += 20;
+    else if (totalVolume > 50000) score += 15;
+    else if (totalVolume > 10000) score += 10;
+    else if (totalVolume > 1000) score += 5;
+    
+    return Math.min(100, Math.round(score));
   }
 
   // --- Detection Algorithms ---
@@ -164,9 +230,6 @@ export class FraudDetector {
   // 1. Cycles (DFS)
   private detectCycles(): string[][] {
     const cycles: string[][] = [];
-    const visited = new Set<string>();
-    const recursionStack = new Set<string>();
-    const path: string[] = [];
 
     // We'll use a simplified approach: iterate all nodes, run DFS limited depth.
     const nodes = Array.from(this.nodeStats.keys());

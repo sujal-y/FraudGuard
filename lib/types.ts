@@ -21,13 +21,14 @@ export interface FraudRing {
   member_accounts: string[];
   pattern_type: 'Circular Routing' | 'Layered Shell' | 'Smurfing (Fan-in)' | 'Smurfing (Fan-out)';
   details: string;
+  risk_score: number;
 }
 
 export interface SuspiciousAccount {
   account_id: string;
+  suspicion_score: number;
   detected_patterns: string[];
-  ring_ids: string[];
-  risk_score: number;
+  ring_id: string;
 }
 
 export interface AnalysisResult {
@@ -39,4 +40,5 @@ export interface AnalysisResult {
     flagged_accounts: number;
     flagged_value: number;
   };
+  processing_time_seconds?: number;
 }

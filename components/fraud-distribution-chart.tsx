@@ -113,7 +113,7 @@ export default function FraudDistributionChart({ rings, transactions }: FraudDis
           TOTAL: {totalSuspicious.toLocaleString()}
         </span>
       </div>
-      <div className="flex-1 min-h-[300px] p-4">
+      <div className="flex-1 min-h-[300px] p-4 flex items-center justify-center">
         <ResponsiveContainer width="100%" height="100%">
           <PieChart>
             <Pie
@@ -122,7 +122,7 @@ export default function FraudDistributionChart({ rings, transactions }: FraudDis
               activeShape={renderActiveShape}
               data={data}
               cx="50%"
-              cy="50%"
+              cy="45%"
               innerRadius={60}
               outerRadius={80}
               paddingAngle={4}

@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { FraudRing } from '@/lib/types';
+import { FraudRing, AnalysisResult } from '@/lib/types';
 import { Download, Filter } from 'lucide-react';
 import Papa from 'papaparse';
 
-export default function FraudTable({ rings }: { rings: FraudRing[] }) {
+export default function FraudTable({ rings, result }: { rings: FraudRing[], result: AnalysisResult }) {
   const [filter, setFilter] = useState<'All' | 'Circular Routing' | 'Layered Shell' | 'Smurfing'>('All');
 
   if (rings.length === 0) return null;
@@ -17,9 +17,10 @@ export default function FraudTable({ rings }: { rings: FraudRing[] }) {
   const handleDownloadCSV = () => {
     const csvData = filteredRings.map(ring => ({
       RingID: ring.ring_id,
-      Pattern: ring.pattern_type,
-      Members: ring.member_accounts.join('; '),
-      Details: ring.details
+      PatternType: ring.pattern_type,
+      MemberCount: ring.member_accounts.length,
+      RiskScore: ring.risk_score,
+      MemberAccountIDs: ring.member_accounts.join(', ')
     }));
     
     const csv = Papa.unparse(csvData);
@@ -34,19 +35,35 @@ export default function FraudTable({ rings }: { rings: FraudRing[] }) {
   };
 
   const handleDownloadJSON = () => {
-    const jsonData = filteredRings.map(ring => ({
-      ring_id: ring.ring_id,
-      pattern_type: ring.pattern_type,
-      member_accounts: ring.member_accounts,
-      details: ring.details
-    }));
+    const jsonOutput = {
+      suspicious_accounts: result.suspicious_accounts.map(acc => ({
+        account_id: acc.account_id,
+        suspicion_score: acc.suspicion_score,
+        detected_patterns: acc.detected_patterns,
+        ring_id: acc.ring_id
+      })),
+      fraud_rings: filteredRings.map(ring => ({
+        ring_id: ring.ring_id,
+        member_accounts: ring.member_accounts,
+        pattern_type: ring.pattern_type === 'Circular Routing' ? 'cycle' : 
+                      ring.pattern_type === 'Layered Shell' ? 'layered_shell' :
+                      ring.pattern_type === 'Smurfing (Fan-in)' ? 'smurfing_fan_in' : 'smurfing_fan_out',
+        risk_score: ring.risk_score
+      })),
+      summary: {
+        total_accounts_analyzed: result.graph_stats.total_accounts,
+        suspicious_accounts_flagged: result.graph_stats.flagged_accounts,
+        fraud_rings_detected: rings.length,
+        processing_time_seconds: result.processing_time_seconds || 0
+      }
+    };
     
-    const json = JSON.stringify(jsonData, null, 2);
+    const json = JSON.stringify(jsonOutput, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.setAttribute("download", "fraud_rings_report.json");
+    link.setAttribute("download", "fraud_analysis_report.json");
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -105,10 +122,11 @@ export default function FraudTable({ rings }: { rings: FraudRing[] }) {
         <table className="w-full text-left text-sm">
           <thead className="bg-black text-zinc-500 font-mono text-xs uppercase tracking-wider border-b border-white/10 sticky top-0 z-10">
             <tr>
-              <th className="px-6 py-3 font-medium bg-black">ID</th>
-              <th className="px-6 py-3 font-medium bg-black">Pattern</th>
-              <th className="px-6 py-3 font-medium bg-black">Involved Accounts</th>
-              <th className="px-6 py-3 font-medium bg-black">Analysis</th>
+              <th className="px-6 py-3 font-medium bg-black">Ring ID</th>
+              <th className="px-6 py-3 font-medium bg-black">Pattern Type</th>
+              <th className="px-6 py-3 font-medium bg-black">Member Count</th>
+              <th className="px-6 py-3 font-medium bg-black">Risk Score</th>
+              <th className="px-6 py-3 font-medium bg-black">Member Account IDs</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-white/5 text-zinc-300">
@@ -127,22 +145,34 @@ export default function FraudTable({ rings }: { rings: FraudRing[] }) {
                     {ring.pattern_type}
                   </span>
                 </td>
+                <td className="px-6 py-4 font-mono text-sm text-white">
+                  {ring.member_accounts.length}
+                </td>
                 <td className="px-6 py-4">
-                  <div className="flex flex-wrap gap-1">
-                    {ring.member_accounts.slice(0, 4).map(acc => (
-                      <span key={acc} className="font-mono text-[10px] bg-white/5 px-1.5 py-0.5 rounded text-zinc-400 border border-white/5">
-                        {acc}
-                      </span>
-                    ))}
-                    {ring.member_accounts.length > 4 && (
-                      <span className="font-mono text-[10px] text-zinc-500 px-1.5 py-0.5">
-                        +{ring.member_accounts.length - 4}
-                      </span>
-                    )}
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 bg-zinc-800 rounded-full h-1.5 overflow-hidden max-w-[100px]">
+                      <div 
+                        className={`h-full rounded-full transition-all ${
+                          ring.risk_score >= 75 ? 'bg-red-500' :
+                          ring.risk_score >= 50 ? 'bg-orange-500' :
+                          'bg-yellow-500'
+                        }`}
+                        style={{ width: `${ring.risk_score}%` }}
+                      ></div>
+                    </div>
+                    <span className={`font-mono text-xs font-bold min-w-[2.5rem] text-right ${
+                      ring.risk_score >= 75 ? 'text-red-400' :
+                      ring.risk_score >= 50 ? 'text-orange-400' :
+                      'text-yellow-400'
+                    }`}>
+                      {ring.risk_score}
+                    </span>
                   </div>
                 </td>
-                <td className="px-6 py-4 text-xs text-zinc-500 font-mono">
-                  {ring.details}
+                <td className="px-6 py-4">
+                  <div className="font-mono text-xs text-zinc-400 max-w-md">
+                    {ring.member_accounts.join(', ')}
+                  </div>
                 </td>
               </tr>
             ))}
