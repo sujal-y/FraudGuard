@@ -29,7 +29,7 @@ export default function StatsPanel({ result }: { result: AnalysisResult }) {
     },
     {
       label: 'RISK VOLUME',
-      value: `$${result.graph_stats.flagged_value.toLocaleString()}`,
+      value: result.graph_stats.flagged_value.toLocaleString(),
       icon: DollarSign,
       color: 'text-orange-400',
       bg: 'bg-orange-500/10',

@@ -15,6 +15,7 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
   const containerRef = useRef<HTMLDivElement>(null);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [transform, setTransform] = useState({ k: 1, x: 0, y: 0 });
+  const [filter, setFilter] = useState<'All' | 'Circular' | 'Shell' | 'Smurf'>('All');
 
   // Reset view handler
   const handleResetZoom = () => {
@@ -72,12 +73,18 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
     const defs = svg.append("defs");
 
     // Glow filter
-    const filter = defs.append("filter")
-      .attr("id", "glow");
-    filter.append("feGaussianBlur")
-      .attr("stdDeviation", "2.5")
+    const filterDef = defs.append("filter")
+      .attr("id", "glow")
+      .attr("x", "-50%")
+      .attr("y", "-50%")
+      .attr("width", "200%")
+      .attr("height", "200%");
+    
+    filterDef.append("feGaussianBlur")
+      .attr("stdDeviation", "3.5")
       .attr("result", "coloredBlur");
-    const feMerge = filter.append("feMerge");
+      
+    const feMerge = filterDef.append("feMerge");
     feMerge.append("feMergeNode").attr("in", "coloredBlur");
     feMerge.append("feMergeNode").attr("in", "SourceGraphic");
 
@@ -85,29 +92,43 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
     defs.append("marker")
       .attr("id", "arrowhead")
       .attr("viewBox", "0 -5 10 10")
-      .attr("refX", 20) // Position
+      .attr("refX", 24) // Adjusted for larger nodes
       .attr("refY", 0)
       .attr("markerWidth", 6)
       .attr("markerHeight", 6)
       .attr("orient", "auto")
       .append("path")
       .attr("d", "M0,-5L10,0L0,5")
-      .attr("fill", "#52525b"); // zinc-600
+      .attr("fill", "#71717a"); // zinc-500
 
     // --- Data Processing ---
     const nodes = new Set<string>();
     const links: any[] = [];
     
-    // Filter logic: Show suspicious nodes + 1-hop neighbors, or top 300 transactions if no fraud
+    // Filter logic
     const suspiciousNodes = new Set<string>();
-    rings.forEach(r => r.member_accounts.forEach(m => suspiciousNodes.add(m)));
+    
+    // Filter rings based on selection
+    const activeRings = rings.filter(r => {
+      if (filter === 'All') return true;
+      if (filter === 'Circular') return r.pattern_type === 'Circular Routing';
+      if (filter === 'Shell') return r.pattern_type === 'Layered Shell';
+      if (filter === 'Smurf') return r.pattern_type.includes('Smurfing');
+      return true;
+    });
+
+    activeRings.forEach(r => r.member_accounts.forEach(m => suspiciousNodes.add(m)));
     
     let displayTransactions = transactions;
-    if (suspiciousNodes.size > 0) {
+    
+    if (filter !== 'All') {
       displayTransactions = transactions.filter(t => 
         suspiciousNodes.has(t.sender_id) || suspiciousNodes.has(t.receiver_id)
       );
-      // If still too many, limit
+    } else if (suspiciousNodes.size > 0) {
+      displayTransactions = transactions.filter(t => 
+        suspiciousNodes.has(t.sender_id) || suspiciousNodes.has(t.receiver_id)
+      );
       if (displayTransactions.length > 500) displayTransactions = displayTransactions.slice(0, 500);
     } else {
       displayTransactions = transactions.slice(0, 300);
@@ -123,7 +144,6 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
       id, 
       isSuspicious: suspiciousNodes.has(id),
       group: rings.find(r => r.member_accounts.includes(id))?.pattern_type || 'Normal',
-      // Calculate degree for size
       degree: links.filter(l => l.source === id || l.target === id).length
     }));
 
@@ -142,17 +162,17 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
 
     // --- Simulation ---
     const simulation = d3.forceSimulation(nodesData as any)
-      .force("link", d3.forceLink(links).id((d: any) => d.id).distance(80))
-      .force("charge", d3.forceManyBody().strength(-150))
+      .force("link", d3.forceLink(links).id((d: any) => d.id).distance(100))
+      .force("charge", d3.forceManyBody().strength(-250))
       .force("center", d3.forceCenter(width / 2, height / 2))
-      .force("collide", d3.forceCollide().radius((d: any) => 5 + Math.sqrt(d.degree) * 2));
+      .force("collide", d3.forceCollide().radius((d: any) => 8 + Math.sqrt(d.degree) * 3));
 
     // --- Drawing ---
     
     // Links
     const link = g.append("g")
-      .attr("stroke", "#3f3f46") // zinc-700
-      .attr("stroke-opacity", 0.4)
+      .attr("stroke", "#52525b") // zinc-600
+      .attr("stroke-opacity", 0.3)
       .selectAll("line")
       .data(links)
       .join("line")
@@ -161,31 +181,57 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
 
     // Nodes
     const node = g.append("g")
-      .attr("stroke", "#18181b") // zinc-950
-      .attr("stroke-width", 1.5)
+      .attr("stroke", "#09090b") // zinc-950
+      .attr("stroke-width", 2)
       .selectAll("circle")
       .data(nodesData)
       .join("circle")
-      .attr("r", (d: any) => 4 + Math.sqrt(d.degree) * 1.5) // Size based on degree
+      .attr("r", (d: any) => 6 + Math.sqrt(d.degree) * 2) // Larger base size
       .attr("fill", (d: any) => {
-        if (d.group === 'Circular Routing') return "#ef4444"; // Red
-        if (d.group === 'Layered Shell') return "#f97316"; // Orange
-        if (d.group.includes('Smurfing')) return "#eab308"; // Yellow
-        return "#3b82f6"; // Blue
+        if (d.group === 'Circular Routing') return "#ff0055"; // Neon Red
+        if (d.group === 'Layered Shell') return "#ff9900"; // Neon Orange
+        if (d.group.includes('Smurfing')) return "#ffff00"; // Neon Yellow
+        return "#00ccff"; // Neon Cyan
       })
       .style("filter", (d: any) => d.isSuspicious ? "url(#glow)" : null)
       .style("cursor", "pointer")
+      .style("transition", "all 0.3s ease") // CSS transition for smooth hover
       .call(drag(simulation) as any)
       .on("click", (event, d: any) => {
         event.stopPropagation();
         setSelectedNode(d.id);
       });
 
-    // Hover effects
+    // Hover effects using D3 transitions
     node.on("mouseover", function(event, d: any) {
-      d3.select(this).attr("stroke", "#fff").attr("stroke-width", 2);
+      // Highlight node
+      d3.select(this)
+        .transition().duration(200)
+        .attr("r", (d: any) => (6 + Math.sqrt(d.degree) * 2) * 1.3) // Scale up
+        .attr("stroke", "#fff")
+        .attr("stroke-width", 3);
+      
+      // Highlight connected links
+      link
+        .transition().duration(200)
+        .style("stroke", (l: any) => (l.source.id === d.id || l.target.id === d.id) ? "#fff" : "#52525b")
+        .style("stroke-opacity", (l: any) => (l.source.id === d.id || l.target.id === d.id) ? 1 : 0.1)
+        .style("stroke-width", (l: any) => (l.source.id === d.id || l.target.id === d.id) ? 2 : 1);
+
     }).on("mouseout", function(event, d: any) {
-      d3.select(this).attr("stroke", "#18181b").attr("stroke-width", 1.5);
+      // Reset node
+      d3.select(this)
+        .transition().duration(200)
+        .attr("r", (d: any) => 6 + Math.sqrt(d.degree) * 2)
+        .attr("stroke", "#09090b")
+        .attr("stroke-width", 2);
+      
+      // Reset links
+      link
+        .transition().duration(200)
+        .style("stroke", "#52525b")
+        .style("stroke-opacity", 0.3)
+        .style("stroke-width", 1);
     });
 
     // Simulation tick
@@ -225,7 +271,7 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
         .on("end", dragended);
     }
 
-  }, [transactions, rings]);
+  }, [transactions, rings, filter]);
 
   return (
     <div className="relative bg-[#0a0a0a] rounded-xl overflow-hidden border border-white/10 shadow-2xl h-[700px] flex flex-col">
@@ -235,35 +281,55 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
           <h3 className="font-mono text-xs text-zinc-400 uppercase tracking-widest mb-2">Network Topology</h3>
           <div className="flex flex-col gap-2 text-[10px] font-mono">
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.6)]"></span> 
+              <span className="w-2 h-2 rounded-full bg-[#ff0055] shadow-[0_0_8px_#ff0055]"></span> 
               <span className="text-zinc-300">Circular Loop</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-orange-500 shadow-[0_0_8px_rgba(249,115,22,0.6)]"></span> 
+              <span className="w-2 h-2 rounded-full bg-[#ff9900] shadow-[0_0_8px_#ff9900]"></span> 
               <span className="text-zinc-300">Shell Chain</span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-yellow-500 shadow-[0_0_8px_rgba(234,179,8,0.6)]"></span> 
+              <span className="w-2 h-2 rounded-full bg-[#ffff00] shadow-[0_0_8px_#ffff00]"></span> 
               <span className="text-zinc-300">Smurfing Hub</span>
             </div>
           </div>
         </div>
 
-        <div className="pointer-events-auto flex flex-col gap-2">
-           <button 
-            onClick={handleResetZoom}
-            className="p-2 bg-black/50 backdrop-blur-md border border-white/10 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-            title="Reset View"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-          <button 
-            onClick={handleDownload}
-            className="p-2 bg-black/50 backdrop-blur-md border border-white/10 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-            title="Download Graph (SVG)"
-          >
-            <Download className="w-4 h-4" />
-          </button>
+        <div className="pointer-events-auto flex flex-col gap-2 items-end">
+           {/* Filter Controls */}
+           <div className="flex gap-1 bg-black/50 backdrop-blur-md border border-white/10 rounded-lg p-1 mb-2">
+            {(['All', 'Circular', 'Shell', 'Smurf'] as const).map((f) => (
+              <button
+                key={f}
+                onClick={() => setFilter(f)}
+                className={`
+                  px-2 py-1 rounded text-[10px] font-mono uppercase transition-colors
+                  ${filter === f 
+                    ? 'bg-white/20 text-white' 
+                    : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5'}
+                `}
+              >
+                {f}
+              </button>
+            ))}
+           </div>
+
+           <div className="flex gap-2">
+            <button 
+              onClick={handleResetZoom}
+              className="p-2 bg-black/50 backdrop-blur-md border border-white/10 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+              title="Reset View"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+            <button 
+              onClick={handleDownload}
+              className="p-2 bg-black/50 backdrop-blur-md border border-white/10 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+              title="Download Graph (SVG)"
+            >
+              <Download className="w-4 h-4" />
+            </button>
+           </div>
         </div>
       </div>
 

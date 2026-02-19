@@ -9,6 +9,8 @@ import { Transaction, AnalysisResult } from '@/lib/types';
 import { FraudDetector } from '@/lib/fraud-detection';
 import { Shield, ChevronRight } from 'lucide-react';
 
+import FraudDistributionChart from '@/components/fraud-distribution-chart';
+
 export default function Home() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
@@ -148,7 +150,14 @@ export default function Home() {
               </div>
             </div>
 
-            <FraudTable rings={analysisResult.rings} />
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+              <div className="lg:col-span-2">
+                <FraudTable rings={analysisResult.rings} />
+              </div>
+              <div className="lg:col-span-1">
+                <FraudDistributionChart rings={analysisResult.rings} transactions={transactions} />
+              </div>
+            </div>
           </div>
         )}
       </div>
