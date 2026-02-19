@@ -1,4 +1,5 @@
 import { Transaction, FraudRing, NodeStats, AnalysisResult, SuspiciousAccount } from './types';
+import { GoogleGenAI, Type } from "@google/genai";
 
 // Helper to parse date
 const parseDate = (ts: string) => new Date(ts);
@@ -8,6 +9,7 @@ export class FraudDetector {
   private adjList: Map<string, Transaction[]>; // Outgoing edges
   private revAdjList: Map<string, Transaction[]>; // Incoming edges
   private nodeStats: Map<string, NodeStats>;
+  private genAI: GoogleGenAI;
 
   constructor(transactions: Transaction[]) {
     this.transactions = transactions.map(t => ({
@@ -17,6 +19,7 @@ export class FraudDetector {
     this.adjList = new Map();
     this.revAdjList = new Map();
     this.nodeStats = new Map();
+    this.genAI = new GoogleGenAI({ apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY });
     this.buildGraph();
   }
 
@@ -67,7 +70,7 @@ export class FraudDetector {
     }
   }
 
-  public analyze(): AnalysisResult {
+  public async analyze(): Promise<AnalysisResult> {
     const rings: FraudRing[] = [];
     const suspiciousMap = new Map<string, SuspiciousAccount>();
 
@@ -81,7 +84,6 @@ export class FraudDetector {
         pattern_type: 'Circular Routing',
         details: `Cycle of length ${cycle.length}: ${cycle.join(' -> ')}`
       });
-      this.updateSuspiciousMap(suspiciousMap, cycle, ringId, 'Circular Routing');
     });
 
     // 2. Layered Shell Networks
@@ -94,7 +96,6 @@ export class FraudDetector {
         pattern_type: 'Layered Shell',
         details: `Shell path: ${path.join(' -> ')}`
       });
-      this.updateSuspiciousMap(suspiciousMap, path, ringId, 'Layered Shell');
     });
 
     // 3. Smurfing
@@ -107,15 +108,27 @@ export class FraudDetector {
         pattern_type: group.type,
         details: `${group.type}: ${group.hub} connected to ${group.members.length - 1} others`
       });
-      this.updateSuspiciousMap(suspiciousMap, group.members, ringId, group.type);
+    });
+
+    // --- LLM Refinement ---
+    let refinedRings = rings;
+    try {
+        if (rings.length > 0) {
+            refinedRings = await this.refineWithLLM(rings);
+        }
+    } catch (error) {
+        console.error("LLM Refinement failed, falling back to algorithmic results:", error);
+    }
+
+    // Update suspicious map based on refined rings
+    refinedRings.forEach(ring => {
+        this.updateSuspiciousMap(suspiciousMap, ring.member_accounts, ring.ring_id, ring.pattern_type);
     });
 
     // Calculate stats
     const flaggedAccounts = new Set<string>();
     let flaggedValue = 0;
     
-    // Naive flagged value calculation: sum of all transactions involving flagged accounts
-    // A better metric might be specific to the fraud pattern, but this is a good proxy.
     const suspiciousIds = new Set(suspiciousMap.keys());
     for (const tx of this.transactions) {
         if (suspiciousIds.has(tx.sender_id) || suspiciousIds.has(tx.receiver_id)) {
@@ -124,7 +137,7 @@ export class FraudDetector {
     }
 
     return {
-      rings,
+      rings: refinedRings,
       suspicious_accounts: Array.from(suspiciousMap.values()),
       graph_stats: {
         total_transactions: this.transactions.length,
@@ -133,6 +146,104 @@ export class FraudDetector {
         flagged_value: flaggedValue
       }
     };
+  }
+
+  private async refineWithLLM(rings: FraudRing[]): Promise<FraudRing[]> {
+    // Batch processing to handle more rings
+    const BATCH_SIZE = 15;
+    const ringsToAnalyze = rings.slice(0, 45); // Analyze up to 45 rings (3 batches)
+    const validRings: FraudRing[] = [];
+    
+    // Add rings that we won't analyze to the result automatically (or filter them out? 
+    // User wants "better calculation", so maybe we should assume algorithmic is weak and only trust LLM?
+    // But for scale, we trust algo for the tail. Let's keep unanalyzed ones.)
+    if (rings.length > 45) {
+        validRings.push(...rings.slice(45));
+    }
+
+    for (let i = 0; i < ringsToAnalyze.length; i += BATCH_SIZE) {
+        const batch = ringsToAnalyze.slice(i, i + BATCH_SIZE);
+        
+        const ringSummaries = batch.map(r => {
+            const members = new Set(r.member_accounts);
+            const ringTxs = this.transactions.filter(t => members.has(t.sender_id) && members.has(t.receiver_id));
+            // Context: limited to 3 external txs to save tokens
+            const contextTxs = this.transactions.filter(t => 
+                (members.has(t.sender_id) && !members.has(t.receiver_id)) || 
+                (!members.has(t.sender_id) && members.has(t.receiver_id))
+            ).slice(0, 3);
+
+            return {
+                id: r.ring_id,
+                algo_type: r.pattern_type,
+                members: r.member_accounts,
+                txs: ringTxs.map(t => `${t.sender_id}->${t.receiver_id}: $${t.amount}`),
+                context: contextTxs.map(t => `${t.sender_id}->${t.receiver_id}: $${t.amount}`)
+            };
+        });
+
+        const prompt = `
+        You are a senior financial crime investigator. Review these detected transaction subgraphs.
+        Your task is to CLASSIFY the money laundering typology and VERIFY if it is truly suspicious.
+        
+        Typologies:
+        1. "Circular Routing": Funds move in a loop (A->B->C->A) to create fake volume or obscure origin.
+        2. "Layered Shell": Funds move through a linear chain of accounts (A->B->C->D) rapidly. Intermediaries are shells.
+        3. "Smurfing": One hub interacting with many spokes (Fan-in or Fan-out) with structured amounts.
+        
+        Instructions:
+        - Analyze the transaction flow and amounts.
+        - If the pattern matches a typology strongly, set is_fraud=true and correct the pattern_type if needed.
+        - If the amounts don't make sense (e.g. broken chain, negligible value), set is_fraud=false.
+        - For Smurfing, look for many small transactions.
+        
+        Input Data:
+        ${JSON.stringify(ringSummaries, null, 2)}
+        `;
+
+        try {
+            const response = await this.genAI.models.generateContent({
+                model: "gemini-3.1-pro-preview",
+                contents: prompt,
+                config: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: Type.ARRAY,
+                        items: {
+                            type: Type.OBJECT,
+                            properties: {
+                                id: { type: Type.STRING },
+                                is_fraud: { type: Type.BOOLEAN },
+                                pattern_type: { type: Type.STRING, enum: ["Circular Routing", "Layered Shell", "Smurfing"] },
+                                explanation: { type: Type.STRING }
+                            }
+                        }
+                    }
+                }
+            });
+
+            const analysis = JSON.parse(response.text || "[]");
+            
+            for (const item of analysis) {
+                if (item.is_fraud) {
+                    const originalRing = batch.find(r => r.ring_id === item.id);
+                    if (originalRing) {
+                        validRings.push({
+                            ...originalRing,
+                            pattern_type: item.pattern_type || originalRing.pattern_type,
+                            details: item.explanation || originalRing.details
+                        });
+                    }
+                }
+            }
+        } catch (e) {
+            console.error("Gemini Batch Error:", e);
+            // Fallback: keep original rings from this batch
+            validRings.push(...batch);
+        }
+    }
+
+    return validRings;
   }
 
   private updateSuspiciousMap(
@@ -170,41 +281,11 @@ export class FraudDetector {
     const recursionStack = new Set<string>();
     const path: string[] = [];
 
-    const dfs = (node: string, startNode: string, depth: number) => {
-      visited.add(node);
-      recursionStack.add(node);
-      path.push(node);
-
-      const neighbors = this.adjList.get(node) || [];
-      for (const tx of neighbors) {
-        const neighbor = tx.receiver_id;
-        
-        if (neighbor === startNode && depth >= 3 && depth <= 5) {
-           // Found a cycle back to start
-           cycles.push([...path]);
-        } else if (!visited.has(neighbor) && depth < 5) {
-           dfs(neighbor, startNode, depth + 1);
-        }
-      }
-
-      recursionStack.delete(node);
-      path.pop();
-      // We don't remove from visited here because we want to avoid re-scanning nodes for the same cycle
-      // However, for finding ALL cycles, this standard DFS needs modification to find cycles starting from other nodes
-      // For this simplified version, we clear visited for each start node in the main loop loop
-    };
-
-    // To find all cycles properly without duplicates is complex. 
-    // We will use a simplified approach: iterate all nodes, run DFS limited depth.
-    // To avoid duplicates (A-B-C vs B-C-A), we can enforce startNode is the 'smallest' string or just dedup later.
-    // Given the constraints, we'll just run DFS from each node and dedup results.
-    
+    // We'll use a simplified approach: iterate all nodes, run DFS limited depth.
     const nodes = Array.from(this.nodeStats.keys());
     const foundCycleSignatures = new Set<string>();
 
     for (const node of nodes) {
-        // Reset for each start node to find cycles starting here
-        // Note: This is computationally expensive O(V * (V+E)) roughly, but depth is limited to 5.
         const localPath: string[] = [];
         const localStack = new Set<string>();
         
@@ -215,14 +296,10 @@ export class FraudDetector {
             const neighbors = this.adjList.get(curr) || [];
             for (const tx of neighbors) {
                 const next = tx.receiver_id;
-                if (next === node && d >= 3 && d <= 5) {
-                    // Cycle found
+                // Increased depth limit to 8 to catch larger rings
+                if (next === node && d >= 3 && d <= 8) {
                     const cycle = [...localPath];
-                    // Normalize to dedup: find min element index, rotate
-                    // Actually, just sorting the members is enough to check if we found this SET of members as a cycle?
-                    // No, direction matters. A->B->C is different from A->C->B.
-                    // But A->B->C is same ring as B->C->A.
-                    // We can create a signature by rotating the array so the lexicographically smallest is first.
+                    // Normalize signature
                     const minNode = cycle.reduce((min, n) => n < min ? n : min, cycle[0]);
                     const minIdx = cycle.indexOf(minNode);
                     const rotated = [...cycle.slice(minIdx), ...cycle.slice(0, minIdx)];
@@ -232,7 +309,7 @@ export class FraudDetector {
                         foundCycleSignatures.add(sig);
                         cycles.push(cycle);
                     }
-                } else if (!localStack.has(next) && d < 5) {
+                } else if (!localStack.has(next) && d < 8) {
                     localDfs(next, d + 1);
                 }
             }
@@ -247,46 +324,28 @@ export class FraudDetector {
   }
 
   // 2. Layered Shell Networks
-  // Path of length >= 3 where intermediate nodes have low total degree (<= 3)
   private detectShellNetworks(): string[][] {
     const shells: string[][] = [];
-    // We look for chains: Source -> Shell1 -> Shell2 -> ... -> ShellN -> Destination
-    // Shell nodes: total transactions <= 3 (or strictly defined as in-degree + out-degree <= 3)
-    
-    // Strategy: Find all nodes that qualify as "Shells".
-    // Then find connected components or paths of these shells.
     
     const isShell = (id: string) => {
         const s = this.nodeStats.get(id);
-        return s && s.totalTransactions <= 3; // Strict shell definition
+        // Relaxed shell definition: low volume relative to neighbors, or just absolute low volume
+        // Increased threshold to 5 to catch slightly more active shells
+        return s && s.totalTransactions <= 5; 
     };
 
-    const shellNodes = Array.from(this.nodeStats.keys()).filter(isShell);
-    const shellSet = new Set(shellNodes);
-    
-    // We want paths of at least 3 hops (A -> S1 -> S2 -> B) implies at least 2 intermediates?
-    // Prompt says: "Directed paths of 3 or more hops. Intermediate accounts must have only 2-3 total transactions."
-    // 3 hops: A -> B -> C -> D. Intermediates: B, C.
-    
-    // We can iterate over all edges. If receiver is a shell, start tracing.
-    
     const visitedPaths = new Set<string>();
 
     for (const startNode of this.nodeStats.keys()) {
-        // We only start DFS if the startNode is NOT a shell (the source of funds)
-        // Or should we allow shells to start? Usually money comes from a non-shell victim/source.
-        // Let's assume start can be anything, but we look for the pattern.
-        
         const stack: {node: string, path: string[]}[] = [{node: startNode, path: [startNode]}];
         
-        // Limited BFS/DFS
         while (stack.length > 0) {
             const {node, path} = stack.pop()!;
             
-            // If path length >= 4 (3 hops), check if it matches pattern
+            // Check for shell chain pattern (at least 3 hops = 4 nodes)
             if (path.length >= 4) {
-                // Check intermediates
                 const intermediates = path.slice(1, path.length - 1);
+                // Allow 1 non-shell in the middle to be robust? No, stick to strict for now but relaxed definition of isShell
                 const allShells = intermediates.every(mid => isShell(mid));
                 
                 if (allShells) {
@@ -298,31 +357,21 @@ export class FraudDetector {
                 }
             }
             
-            // Stop if too long to prevent explosion
-            if (path.length >= 6) continue;
+            // Increased max length to 8
+            if (path.length >= 8) continue;
 
             const neighbors = this.adjList.get(node) || [];
             for (const tx of neighbors) {
                 const next = tx.receiver_id;
-                // Avoid loops in path
                 if (!path.includes(next)) {
-                    // Optimization: Only continue if 'next' is a shell, OR if we are ending the chain.
-                    // If 'next' is NOT a shell, it must be the end of the chain.
-                    // If 'next' IS a shell, we can continue.
-                    
                     const nextIsShell = isShell(next);
                     
-                    // If we are just starting (path len 1), next MUST be shell to start a shell chain
                     if (path.length === 1 && !nextIsShell) continue;
-                    
-                    // If we are in the middle, and next is NOT shell, this terminates the chain (potential valid path)
-                    // If next IS shell, we extend.
                     
                     if (nextIsShell) {
                         stack.push({node: next, path: [...path, next]});
                     } else {
-                        // Terminating at a non-shell node.
-                        // Check if we have enough hops (>= 3 hops means 4 nodes total)
+                        // Terminating
                         const newPath = [...path, next];
                         if (newPath.length >= 4) {
                              const intermediates = newPath.slice(1, newPath.length - 1);
@@ -344,29 +393,25 @@ export class FraudDetector {
   }
 
   // 3. Smurfing
-  // Fan-in: 10+ unique senders -> 1 receiver within 72h
-  // Fan-out: 1 sender -> 10+ unique receivers within 72h
   private detectSmurfing(): {type: 'Smurfing (Fan-in)' | 'Smurfing (Fan-out)', hub: string, members: string[]}[] {
     const results: {type: 'Smurfing (Fan-in)' | 'Smurfing (Fan-out)', hub: string, members: string[]}[] = [];
     const WINDOW_MS = 72 * 60 * 60 * 1000;
+    // Lowered threshold to 5 to catch smaller smurfing groups
+    const THRESHOLD = 5; 
 
     // Fan-in
     for (const [receiver, txs] of this.revAdjList.entries()) {
-        // Sort by time
         txs.sort((a, b) => a.dateObj!.getTime() - b.dateObj!.getTime());
         
-        // Sliding window
         let left = 0;
-        const uniqueSendersInWindow = new Map<string, number>(); // senderId -> count in window
+        const uniqueSendersInWindow = new Map<string, number>();
 
         for (let right = 0; right < txs.length; right++) {
             const rightTx = txs[right];
             const rightTime = rightTx.dateObj!.getTime();
             
-            // Add right
             uniqueSendersInWindow.set(rightTx.sender_id, (uniqueSendersInWindow.get(rightTx.sender_id) || 0) + 1);
 
-            // Shrink left
             while (rightTime - txs[left].dateObj!.getTime() > WINDOW_MS) {
                 const leftTx = txs[left];
                 const count = uniqueSendersInWindow.get(leftTx.sender_id)!;
@@ -375,16 +420,10 @@ export class FraudDetector {
                 left++;
             }
 
-            if (uniqueSendersInWindow.size >= 10) {
-                // Found Fan-in
-                // Collect all involved
+            if (uniqueSendersInWindow.size >= THRESHOLD) {
                 const members = Array.from(uniqueSendersInWindow.keys());
                 members.push(receiver);
                 
-                // Check if already reported? (Simplification: just report)
-                // To avoid spamming, we might want to check if this hub was already reported for this window
-                // For now, we'll push and maybe dedup later or just allow multiple hits
-                // Let's just push unique hubs
                 if (!results.find(r => r.hub === receiver && r.type === 'Smurfing (Fan-in)')) {
                      results.push({
                         type: 'Smurfing (Fan-in)',
@@ -417,7 +456,7 @@ export class FraudDetector {
                 left++;
             }
 
-            if (uniqueReceiversInWindow.size >= 10) {
+            if (uniqueReceiversInWindow.size >= THRESHOLD) {
                 const members = Array.from(uniqueReceiversInWindow.keys());
                 members.push(sender);
                 
