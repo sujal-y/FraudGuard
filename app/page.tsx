@@ -16,20 +16,22 @@ export default function Home() {
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
 
-  const handleDataLoaded = async (data: Transaction[]) => {
+  const handleDataLoaded = (data: Transaction[]) => {
     setTransactions(data);
     setIsAnalyzing(true);
     
-    try {
-      // Run analysis
-      const detector = new FraudDetector(data);
-      const result = await detector.analyze();
-      setAnalysisResult(result);
-    } catch (error) {
-      console.error("Analysis failed:", error);
-    } finally {
-      setIsAnalyzing(false);
-    }
+    // Use setTimeout to allow UI to update before heavy synchronous calculation
+    setTimeout(() => {
+      try {
+        const detector = new FraudDetector(data);
+        const result = detector.analyze();
+        setAnalysisResult(result);
+      } catch (error) {
+        console.error("Analysis failed:", error);
+      } finally {
+        setIsAnalyzing(false);
+      }
+    }, 100);
   };
 
   return (
@@ -47,7 +49,7 @@ export default function Home() {
               </h1>
             </div>
             <p className="text-zinc-500 max-w-xl text-sm leading-relaxed">
-              Next-generation financial crime detection system utilizing graph theory and <span className="text-blue-400 font-medium">Gemini 3.1 Pro</span> to identify 
+              Next-generation financial crime detection system utilizing graph theory to identify 
               circular routing, shell networks, and smurfing patterns in real-time.
             </p>
           </div>
@@ -73,7 +75,7 @@ export default function Home() {
               <Loader2 className="w-12 h-12 text-red-500 animate-spin relative z-10" />
             </div>
             <h2 className="mt-8 text-xl font-mono text-white">Analyzing Transaction Graph</h2>
-            <p className="mt-2 text-zinc-500 text-sm font-mono">Querying Gemini 3.1 Pro for pattern verification...</p>
+            <p className="mt-2 text-zinc-500 text-sm font-mono">Processing {transactions.length.toLocaleString()} transactions...</p>
           </div>
         ) : !analysisResult ? (
           <div className="py-12 animate-in fade-in slide-in-from-bottom-8 duration-700">

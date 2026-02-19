@@ -1,5 +1,4 @@
 import { Transaction, FraudRing, NodeStats, AnalysisResult, SuspiciousAccount } from './types';
-import { GoogleGenAI, Type } from "@google/genai";
 
 // Helper to parse date
 const parseDate = (ts: string) => new Date(ts);
@@ -9,7 +8,6 @@ export class FraudDetector {
   private adjList: Map<string, Transaction[]>; // Outgoing edges
   private revAdjList: Map<string, Transaction[]>; // Incoming edges
   private nodeStats: Map<string, NodeStats>;
-  private genAI: GoogleGenAI;
 
   constructor(transactions: Transaction[]) {
     this.transactions = transactions.map(t => ({
@@ -19,7 +17,6 @@ export class FraudDetector {
     this.adjList = new Map();
     this.revAdjList = new Map();
     this.nodeStats = new Map();
-    this.genAI = new GoogleGenAI({ apiKey: process.env.NEXT_PUBLIC_GEMINI_API_KEY });
     this.buildGraph();
   }
 
@@ -70,7 +67,7 @@ export class FraudDetector {
     }
   }
 
-  public async analyze(): Promise<AnalysisResult> {
+  public analyze(): AnalysisResult {
     const rings: FraudRing[] = [];
     const suspiciousMap = new Map<string, SuspiciousAccount>();
 
@@ -84,6 +81,7 @@ export class FraudDetector {
         pattern_type: 'Circular Routing',
         details: `Cycle of length ${cycle.length}: ${cycle.join(' -> ')}`
       });
+      this.updateSuspiciousMap(suspiciousMap, cycle, ringId, 'Circular Routing');
     });
 
     // 2. Layered Shell Networks
@@ -96,6 +94,7 @@ export class FraudDetector {
         pattern_type: 'Layered Shell',
         details: `Shell path: ${path.join(' -> ')}`
       });
+      this.updateSuspiciousMap(suspiciousMap, path, ringId, 'Layered Shell');
     });
 
     // 3. Smurfing
@@ -108,21 +107,7 @@ export class FraudDetector {
         pattern_type: group.type,
         details: `${group.type}: ${group.hub} connected to ${group.members.length - 1} others`
       });
-    });
-
-    // --- LLM Refinement ---
-    let refinedRings = rings;
-    try {
-        if (rings.length > 0) {
-            refinedRings = await this.refineWithLLM(rings);
-        }
-    } catch (error) {
-        console.error("LLM Refinement failed, falling back to algorithmic results:", error);
-    }
-
-    // Update suspicious map based on refined rings
-    refinedRings.forEach(ring => {
-        this.updateSuspiciousMap(suspiciousMap, ring.member_accounts, ring.ring_id, ring.pattern_type);
+      this.updateSuspiciousMap(suspiciousMap, group.members, ringId, group.type);
     });
 
     // Calculate stats
@@ -137,7 +122,7 @@ export class FraudDetector {
     }
 
     return {
-      rings: refinedRings,
+      rings,
       suspicious_accounts: Array.from(suspiciousMap.values()),
       graph_stats: {
         total_transactions: this.transactions.length,
@@ -146,104 +131,6 @@ export class FraudDetector {
         flagged_value: flaggedValue
       }
     };
-  }
-
-  private async refineWithLLM(rings: FraudRing[]): Promise<FraudRing[]> {
-    // Batch processing to handle more rings
-    const BATCH_SIZE = 15;
-    const ringsToAnalyze = rings.slice(0, 45); // Analyze up to 45 rings (3 batches)
-    const validRings: FraudRing[] = [];
-    
-    // Add rings that we won't analyze to the result automatically (or filter them out? 
-    // User wants "better calculation", so maybe we should assume algorithmic is weak and only trust LLM?
-    // But for scale, we trust algo for the tail. Let's keep unanalyzed ones.)
-    if (rings.length > 45) {
-        validRings.push(...rings.slice(45));
-    }
-
-    for (let i = 0; i < ringsToAnalyze.length; i += BATCH_SIZE) {
-        const batch = ringsToAnalyze.slice(i, i + BATCH_SIZE);
-        
-        const ringSummaries = batch.map(r => {
-            const members = new Set(r.member_accounts);
-            const ringTxs = this.transactions.filter(t => members.has(t.sender_id) && members.has(t.receiver_id));
-            // Context: limited to 3 external txs to save tokens
-            const contextTxs = this.transactions.filter(t => 
-                (members.has(t.sender_id) && !members.has(t.receiver_id)) || 
-                (!members.has(t.sender_id) && members.has(t.receiver_id))
-            ).slice(0, 3);
-
-            return {
-                id: r.ring_id,
-                algo_type: r.pattern_type,
-                members: r.member_accounts,
-                txs: ringTxs.map(t => `${t.sender_id}->${t.receiver_id}: $${t.amount}`),
-                context: contextTxs.map(t => `${t.sender_id}->${t.receiver_id}: $${t.amount}`)
-            };
-        });
-
-        const prompt = `
-        You are a senior financial crime investigator. Review these detected transaction subgraphs.
-        Your task is to CLASSIFY the money laundering typology and VERIFY if it is truly suspicious.
-        
-        Typologies:
-        1. "Circular Routing": Funds move in a loop (A->B->C->A) to create fake volume or obscure origin.
-        2. "Layered Shell": Funds move through a linear chain of accounts (A->B->C->D) rapidly. Intermediaries are shells.
-        3. "Smurfing": One hub interacting with many spokes (Fan-in or Fan-out) with structured amounts.
-        
-        Instructions:
-        - Analyze the transaction flow and amounts.
-        - If the pattern matches a typology strongly, set is_fraud=true and correct the pattern_type if needed.
-        - If the amounts don't make sense (e.g. broken chain, negligible value), set is_fraud=false.
-        - For Smurfing, look for many small transactions.
-        
-        Input Data:
-        ${JSON.stringify(ringSummaries, null, 2)}
-        `;
-
-        try {
-            const response = await this.genAI.models.generateContent({
-                model: "gemini-3.1-pro-preview",
-                contents: prompt,
-                config: {
-                    responseMimeType: "application/json",
-                    responseSchema: {
-                        type: Type.ARRAY,
-                        items: {
-                            type: Type.OBJECT,
-                            properties: {
-                                id: { type: Type.STRING },
-                                is_fraud: { type: Type.BOOLEAN },
-                                pattern_type: { type: Type.STRING, enum: ["Circular Routing", "Layered Shell", "Smurfing"] },
-                                explanation: { type: Type.STRING }
-                            }
-                        }
-                    }
-                }
-            });
-
-            const analysis = JSON.parse(response.text || "[]");
-            
-            for (const item of analysis) {
-                if (item.is_fraud) {
-                    const originalRing = batch.find(r => r.ring_id === item.id);
-                    if (originalRing) {
-                        validRings.push({
-                            ...originalRing,
-                            pattern_type: item.pattern_type || originalRing.pattern_type,
-                            details: item.explanation || originalRing.details
-                        });
-                    }
-                }
-            }
-        } catch (e) {
-            console.error("Gemini Batch Error:", e);
-            // Fallback: keep original rings from this batch
-            validRings.push(...batch);
-        }
-    }
-
-    return validRings;
   }
 
   private updateSuspiciousMap(
