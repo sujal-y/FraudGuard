@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import { Transaction, FraudRing } from '@/lib/types';
-import { Maximize2, ZoomIn, ZoomOut, RefreshCw } from 'lucide-react';
+import { Maximize2, ZoomIn, ZoomOut, RefreshCw, Download } from 'lucide-react';
 
 interface NetworkGraphProps {
   transactions: Transaction[];
@@ -25,6 +25,34 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
       d3.zoom().transform, 
       d3.zoomIdentity
     );
+  };
+
+  const handleDownload = () => {
+    if (!svgRef.current) return;
+    
+    // Serialize SVG
+    const serializer = new XMLSerializer();
+    let source = serializer.serializeToString(svgRef.current);
+    
+    // Add namespaces
+    if(!source.match(/^<svg[^>]+xmlns="http\:\/\/www\.w3\.org\/2000\/svg"/)){
+        source = source.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg"');
+    }
+    if(!source.match(/^<svg[^>]+xmlns:xlink="http\:\/\/www\.w3\.org\/1999\/xlink"/)){
+        source = source.replace(/^<svg/, '<svg xmlns:xlink="http://www.w3.org/1999/xlink"');
+    }
+  
+    // Create blob
+    const blob = new Blob([source], {type: "image/svg+xml;charset=utf-8"});
+    const url = URL.createObjectURL(blob);
+    
+    // Download
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "fraud_network_graph.svg";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
   useEffect(() => {
@@ -229,6 +257,13 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
           >
             <RefreshCw className="w-4 h-4" />
           </button>
+          <button 
+            onClick={handleDownload}
+            className="p-2 bg-black/50 backdrop-blur-md border border-white/10 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+            title="Download Graph (SVG)"
+          >
+            <Download className="w-4 h-4" />
+          </button>
         </div>
       </div>
 
@@ -239,36 +274,82 @@ export default function NetworkGraph({ transactions, rings }: NetworkGraphProps)
 
       {/* Node Inspector */}
       {selectedNode && (
-        <div className="absolute bottom-4 right-4 w-80 bg-black/80 backdrop-blur-xl border border-white/10 rounded-lg shadow-2xl p-0 overflow-hidden z-20 animate-in slide-in-from-right-4 duration-200">
-          <div className="p-3 border-b border-white/10 flex justify-between items-center bg-white/5">
-            <h4 className="font-mono text-sm font-bold text-white">NODE_ID: <span className="text-blue-400">{selectedNode}</span></h4>
-            <button onClick={() => setSelectedNode(null)} className="text-zinc-500 hover:text-white">×</button>
+        <div className="absolute top-4 right-4 bottom-4 w-96 bg-black/90 backdrop-blur-xl border border-white/10 rounded-lg shadow-2xl flex flex-col z-20 animate-in slide-in-from-right-4 duration-200">
+          <div className="p-4 border-b border-white/10 flex justify-between items-center bg-white/5">
+            <div>
+              <h4 className="font-mono text-sm font-bold text-white">ACCOUNT DETAILS</h4>
+              <div className="text-xs text-zinc-400 font-mono mt-0.5">ID: <span className="text-blue-400">{selectedNode}</span></div>
+            </div>
+            <button onClick={() => setSelectedNode(null)} className="text-zinc-500 hover:text-white p-1 hover:bg-white/10 rounded">
+              <Maximize2 className="w-4 h-4 rotate-45" /> {/* Close icon proxy */}
+            </button>
           </div>
-          <div className="p-4 space-y-3">
-            {rings.filter(r => r.member_accounts.includes(selectedNode)).length > 0 ? (
-              rings.filter(r => r.member_accounts.includes(selectedNode)).map(r => (
-                <div key={r.ring_id} className="text-xs">
-                  <div className="flex items-center justify-between mb-1">
-                    <span className="text-zinc-400 font-mono">PATTERN DETECTED</span>
-                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide
-                      ${r.pattern_type === 'Circular Routing' ? 'bg-red-500/20 text-red-400' : ''}
-                      ${r.pattern_type === 'Layered Shell' ? 'bg-orange-500/20 text-orange-400' : ''}
-                      ${r.pattern_type.includes('Smurfing') ? 'bg-yellow-500/20 text-yellow-400' : ''}
-                    `}>
-                      {r.pattern_type}
-                    </span>
-                  </div>
-                  <div className="font-mono text-zinc-300 bg-black/50 p-2 rounded border border-white/5">
-                    ID: {r.ring_id}
-                  </div>
+          
+          <div className="flex-1 overflow-y-auto p-4 space-y-6 custom-scrollbar">
+            {/* Fraud Patterns Section */}
+            <div>
+              <h5 className="text-[10px] font-mono uppercase tracking-widest text-zinc-500 mb-3">Detected Patterns</h5>
+              {rings.filter(r => r.member_accounts.includes(selectedNode)).length > 0 ? (
+                <div className="space-y-2">
+                  {rings.filter(r => r.member_accounts.includes(selectedNode)).map(r => (
+                    <div key={r.ring_id} className="bg-white/5 rounded border border-white/5 p-3">
+                      <div className="flex items-center justify-between mb-2">
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide
+                          ${r.pattern_type === 'Circular Routing' ? 'bg-red-500/20 text-red-400' : ''}
+                          ${r.pattern_type === 'Layered Shell' ? 'bg-orange-500/20 text-orange-400' : ''}
+                          ${r.pattern_type.includes('Smurfing') ? 'bg-yellow-500/20 text-yellow-400' : ''}
+                        `}>
+                          {r.pattern_type}
+                        </span>
+                        <span className="text-[10px] font-mono text-zinc-500">{r.ring_id}</span>
+                      </div>
+                      <p className="text-xs text-zinc-400 leading-relaxed">{r.details}</p>
+                    </div>
+                  ))}
                 </div>
-              ))
-            ) : (
-              <div className="text-xs text-zinc-500 flex items-center gap-2">
-                <div className="w-2 h-2 rounded-full bg-blue-500"></div>
-                No suspicious patterns detected.
+              ) : (
+                <div className="text-xs text-zinc-500 flex items-center gap-2 bg-white/5 p-3 rounded border border-white/5">
+                  <div className="w-1.5 h-1.5 rounded-full bg-emerald-500"></div>
+                  No suspicious patterns detected.
+                </div>
+              )}
+            </div>
+
+            {/* Transaction History Section */}
+            <div>
+              <h5 className="text-[10px] font-mono uppercase tracking-widest text-zinc-500 mb-3">Transaction History</h5>
+              <div className="space-y-2">
+                {transactions
+                  .filter(t => t.sender_id === selectedNode || t.receiver_id === selectedNode)
+                  .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+                  .map(t => {
+                    const isSender = t.sender_id === selectedNode;
+                    return (
+                      <div key={t.transaction_id} className="flex items-center justify-between text-xs p-2 hover:bg-white/5 rounded border border-transparent hover:border-white/5 transition-colors group">
+                        <div className="flex items-center gap-3">
+                          <div className={`w-1.5 h-1.5 rounded-full ${isSender ? 'bg-red-500' : 'bg-emerald-500'}`}></div>
+                          <div>
+                            <div className="text-zinc-300 font-mono">
+                              {isSender ? `→ ${t.receiver_id}` : `← ${t.sender_id}`}
+                            </div>
+                            <div className="text-[10px] text-zinc-600 group-hover:text-zinc-500">
+                              {new Date(t.timestamp).toLocaleDateString()}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="font-mono text-right">
+                          <div className={isSender ? 'text-zinc-400' : 'text-emerald-400'}>
+                            {isSender ? '-' : '+'}${t.amount.toLocaleString()}
+                          </div>
+                          <div className="text-[10px] text-zinc-700 group-hover:text-zinc-600">
+                            {t.transaction_id}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}
