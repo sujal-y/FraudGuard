@@ -1,0 +1,5 @@
+{
+  "name": "FraudGuard: Money Muling Detection",
+  "description": "A graph-based financial crime analysis tool detecting money muling networks, circular routing, and smurfing patterns.",
+  "requestFramePermissions": []
+}
