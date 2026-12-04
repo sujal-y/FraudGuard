@@ -250,8 +250,8 @@ risk_score = min(100, base_score + size_score + volume_score)
 
 #### 1️⃣ Clone Repository
 ```bash
-git clone <repository-url>
-cd fraudguard
+git clone https://github.com/sujal-y/FraudGuard.git
+cd FraudGuard
 ```
 
 #### 2️⃣ Install Dependencies
@@ -384,13 +384,14 @@ Use filter buttons to view specific pattern types:
 
 ## 👥 Team NULL Pointers
 
-<div align="center">
+> Built at **RIFT '26 Hackathon** (2,200+ offline participants) — Bank Fraud Detection Track.
 
+<div align="center">
 | Name | 
 |:----:|
+| **Sujal Y** |
 | **Aravind Dishad** |
 | **Bhargav Pyla** |
-| **Sujal Y** |
 | **Nihaal Surendra Raju**| 
 
 </div>
